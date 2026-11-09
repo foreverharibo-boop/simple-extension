@@ -42,7 +42,10 @@ const state = {
   layoutObserver: null,
   syncTimer: null,
   normalizeTimer: null,
-  normalizeInterval: null,
+  visibilityObserver: null,
+  dirtyUnits: new Set(),
+  normalizeAll: false,
+  syncPending: false,
   originalIndex: 0,
   rendering: false,
   normalizing: false,
@@ -305,7 +308,7 @@ function outlineWithGeometry(node, pillRect, depth = 0, lines = []) {
 }
 
 function buildDebugReport() {
-  const lines = [`[simple extension] v0.7.61 debug report`];
+  const lines = [`[simple extension] v0.7.62 debug report`];
   lines.push(`align 보정 적용 횟수: ${state.alignCount || 0}`);
   lines.push(`중앙정렬 강제 실행 횟수: ${state.centerCount || 0}`);
   lines.push(`전체 블록 중앙 보정 이동량: ${state.centerShift || 0}px`);
@@ -1003,17 +1006,8 @@ function ensureFixedHeader(unit, originalToggle, originalHeader) {
       markCustomPanels(unit);
       unit.primaryToggle?.click();
       enforceContentBox(unit);
-      requestAnimationFrame(() => {
-        enforceContentBox(unit);
-        updateNativeOpenState(unit);
-      });
-      window.setTimeout(() => {
-        enforceContentBox(unit);
-        updateNativeOpenState(unit);
-      }, 250);
-      [60, 120, 180].forEach((delay) => {
-        window.setTimeout(() => enforceContentBox(unit), delay);
-      });
+      normalizeSoon(unit);
+      window.setTimeout(() => normalizeSoon(unit), 250);
     });
   }
 
@@ -1049,13 +1043,8 @@ function ensureSubdrawerHeader(unit, drawer, toggle, content, index) {
     drawer.before(fixed);
     fixed.addEventListener("click", () => {
       toggle.click();
-      requestAnimationFrame(() =>
-        updateDrawerOpenState(toggle, content, fixed),
-      );
-      window.setTimeout(
-        () => updateDrawerOpenState(toggle, content, fixed),
-        250,
-      );
+      normalizeSoon(unit);
+      window.setTimeout(() => normalizeSoon(unit), 250);
     });
   }
 
@@ -1413,7 +1402,17 @@ function sweepListStrays() {
 }
 
 function normalizeAllNativeUnits() {
-  if (state.normalizing || state.rendering) return;
+  state.normalizeTimer = null;
+  if (state.normalizing || state.rendering || !layoutIsVisible()) return;
+  // Preserve external changes queued before disconnecting; our own layout
+  // writes must not feed the observer and start an endless correction loop.
+  markLayoutChanges(state.layoutObserver?.takeRecords() || []);
+  if (state.visibilityObserver?.takeRecords().length) state.normalizeAll = true;
+  const units = state.normalizeAll ? [...state.nativeUnits.values()] : [...state.dirtyUnits];
+  state.normalizeAll = false;
+  state.dirtyUnits.clear();
+  state.layoutObserver?.disconnect();
+  state.visibilityObserver?.disconnect();
   state.normalizing = true;
   try {
     try {
@@ -1421,8 +1420,8 @@ function normalizeAllNativeUnits() {
     } catch (error) {
       recordDebugError("centering", error);
     }
-    state.nativeUnits.forEach((unit) => {
-      if (!state.ui?.contains(unit.element)) return;
+    units.forEach((unit) => {
+      if (!state.ui?.contains(unit.element) || !unit.element.getClientRects().length) return;
       // 유닛 하나에서 에러가 나도 나머지 유닛 처리는 계속되도록 단계별 격리
       try {
         const header = findPrimaryToggle(unit.element);
@@ -1484,12 +1483,72 @@ function normalizeAllNativeUnits() {
     }
   } finally {
     state.normalizing = false;
+    observeLayoutChanges();
   }
 }
 
-function normalizeSoon() {
-  window.clearTimeout(state.normalizeTimer);
+function layoutIsVisible() {
+  return !document.hidden && Boolean(state.root?.isConnected && state.root.getClientRects().length)
+    && getComputedStyle(state.root).visibility !== "hidden";
+}
+
+function unitForNode(node) {
+  const element = node?.nodeType === 1 ? node : node?.parentElement;
+  const host = element?.closest?.(".se-native-unit");
+  return host ? state.nativeUnits.get(host.dataset.seNativeKey) : null;
+}
+
+function markLayoutChanges(mutations) {
+  for (const mutation of mutations) {
+    const element = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
+    if (element?.closest(".se-fixed-extension-header, .se-native-movebar, .se-theme-picker")) continue;
+    const unit = unitForNode(element);
+    if (unit) state.dirtyUnits.add(unit);
+    else state.normalizeAll = true;
+  }
+}
+
+function scheduleNormalization() {
+  if (!layoutIsVisible() || state.normalizeTimer !== null) return;
+  if (!state.normalizeAll && !state.dirtyUnits.size) return;
   state.normalizeTimer = window.setTimeout(normalizeAllNativeUnits, 40);
+}
+
+function normalizeSoon(unit = null) {
+  if (unit) state.dirtyUnits.add(unit);
+  else state.normalizeAll = true;
+  scheduleNormalization();
+}
+
+function observeLayoutChanges() {
+  if (!state.layoutObserver) return;
+  state.layoutObserver.observe(state.root, {
+    childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ["class", "style", "hidden", "open", "data-se-theme"],
+  });
+  // Observe only ancestors, not the whole document subtree. Drawer opening,
+  // host theme changes and CSS visibility switches can all happen above us.
+  for (let ancestor = state.root.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    state.visibilityObserver.observe(ancestor, {
+      attributes: true, attributeFilter: ["class", "style", "hidden", "open"],
+    });
+  }
+}
+
+function stopLayoutWork() {
+  window.clearTimeout(state.normalizeTimer);
+  window.clearTimeout(state.syncTimer);
+  state.normalizeTimer = null;
+  state.syncTimer = null;
+}
+
+function resumeLayoutWork() {
+  if (!layoutIsVisible()) {
+    stopLayoutWork();
+    return;
+  }
+  if (state.syncPending) syncSoon();
+  normalizeSoon();
 }
 
 function ensureNativeMoveBar(unit) {
@@ -1549,13 +1608,13 @@ function prepareNativeUnit(unit) {
   if (header && !header.dataset.seNativeListener) {
     header.dataset.seNativeListener = "true";
     header.addEventListener("click", () => {
-      requestAnimationFrame(() => updateNativeOpenState(unit));
-      window.setTimeout(() => updateNativeOpenState(unit), 250);
+      normalizeSoon(unit);
+      window.setTimeout(() => normalizeSoon(unit), 250);
     });
   }
 
   ensureNativeMoveBar(unit);
-  requestAnimationFrame(() => updateNativeOpenState(unit));
+  normalizeSoon(unit);
   return element;
 }
 
@@ -1761,8 +1820,12 @@ function styleNativeTopBar() {
 }
 
 function syncSoon() {
-  window.clearTimeout(state.syncTimer);
+  state.syncPending = true;
+  if (!layoutIsVisible() || state.syncTimer !== null) return;
   state.syncTimer = window.setTimeout(() => {
+    state.syncTimer = null;
+    if (!layoutIsVisible()) return;
+    state.syncPending = false;
     consolidateLegacyExtrasApi();
     if (registerNativeUnits()) render();
   }, 80);
@@ -1883,25 +1946,28 @@ function initialize() {
   );
 
   state.layoutObserver = new MutationObserver((mutations) => {
-    const hasNativeChange = mutations.some((mutation) => {
-      if (
-        mutation.target.closest?.(
-          ".se-fixed-extension-header, .se-native-movebar, .se-theme-picker",
-        )
-      )
-        return false;
-      return [...mutation.addedNodes, ...mutation.removedNodes].some(
-        (node) =>
-          node.nodeType === 1 && !node.classList?.contains("se-ignore-native"),
-      );
-    });
-    if (hasNativeChange) normalizeSoon();
+    if (!layoutIsVisible()) {
+      state.normalizeAll = true;
+      state.dirtyUnits.clear();
+      stopLayoutWork();
+      return;
+    }
+    markLayoutChanges(mutations);
+    scheduleNormalization();
   });
-  state.layoutObserver.observe(state.ui, { childList: true, subtree: true });
-  state.normalizeInterval = globalThis.setInterval(
-    normalizeAllNativeUnits,
-    500,
-  );
+  state.visibilityObserver = new MutationObserver(resumeLayoutWork);
+  observeLayoutChanges();
+  document.addEventListener("visibilitychange", resumeLayoutWork);
+  window.addEventListener("resize", resumeLayoutWork);
+  window.addEventListener("pageshow", resumeLayoutWork);
+  const panel = state.root.closest("#rm_extensions_block");
+  const onLayoutEvent = (event) => normalizeSoon(unitForNode(event.target));
+  panel?.addEventListener("transitionend", onLayoutEvent);
+  panel?.addEventListener("animationend", onLayoutEvent);
+  state.root.addEventListener("input", onLayoutEvent);
+  state.root.addEventListener("change", onLayoutEvent);
+  // Captured load events cover images whose dimensions arrive after insertion.
+  state.root.addEventListener("load", onLayoutEvent, true);
 
   document.addEventListener("click", (event) => {
     if (!event.target.closest(".se-theme-picker, .se-palette-button")) {
@@ -1915,7 +1981,7 @@ function initialize() {
     }
   });
 
-  console.info("[simple extension] v0.7.61 loaded — native SillyTavern layout themed");
+  console.info("[simple extension] v0.7.62 loaded — native SillyTavern layout themed");
   return true;
 }
 
@@ -1937,7 +2003,7 @@ function outlineElement(element, depth = 0, maxDepth = 5) {
 
 globalThis.simpleExtensionDebug = (filter = "") => {
   const query = String(filter).toLocaleLowerCase();
-  const lines = [`[simple extension] v0.7.61 debug dump`];
+  const lines = [`[simple extension] v0.7.62 debug dump`];
   state.nativeUnits.forEach((unit) => {
     if (query && !unit.title.toLocaleLowerCase().includes(query)) return;
     lines.push(`===== ${unit.title} (${unit.key}) =====`);
