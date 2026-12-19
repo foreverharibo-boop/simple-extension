@@ -1232,7 +1232,6 @@
 #rm_extensions_block .se-native-unit input[type="checkbox"] {
   appearance: none !important;
   -webkit-appearance: none !important;
-  opacity: 1 !important;
   filter: brightness(1.2) !important;
   display: grid !important;
   place-content: center !important;
